@@ -28,6 +28,7 @@ import { BATCH_EDIT_MAX_CARDS } from "../../lib/batchLimits.js";
 import { fixDisplayText } from "../../lib/fixUtf8Mojibake.js";
 import { applyPokumonArchiveFilter } from "../../lib/pokumonArchiveFilter.js";
 import { exactExploreCardTitle, resolveExploreSpecies } from "../../lib/exploreSpeciesSearch.js";
+import { normalizeCardLanguages } from "../../lib/cardLanguage.js";
 
 export { BATCH_EDIT_MAX_CARDS };
 
@@ -851,6 +852,7 @@ export async function fetchCards(params = {}) {
     pose = [],
     jumbo_card = "",
     has_image = "",
+    language = [],
     card_id = "",
     annotation_field_key = "",
     annotation_field_value = "",
@@ -872,12 +874,22 @@ export async function fetchCards(params = {}) {
   const species = resolveExploreSpecies(qTrim);
   const exactTitle = exactExploreCardTitle(qTrim);
   const cardsTable = species ? "explore_species_cards" : "cards";
+  const languages = normalizeCardLanguages(language);
+  const applyLanguageFilter = (query) => {
+    if (!languages.length) return query;
+    // Only Pokumon supplies these languages. Narrow first using the source index.
+    if (languages.every((code) => !["en", "ja", "und"].includes(code))) {
+      query = query.eq("origin", "manual").eq("origin_detail", "pokumon");
+    }
+    return query.overlaps("card_language_codes", languages);
+  };
 
   // ── Count-only fast path: lightweight head request, cards only, no annotations ──
   if (count_only) {
     const buildCountQuery = (hasImage) => {
       let cq = sb.from(cardsTable).select("id", { count: "exact", head: true });
       if (species) cq = cq.eq("species_id", species.id);
+      cq = applyLanguageFilter(cq);
 
       if (source === "TCG") {
         cq = applyEnglishTcgSourceFilter(cq);
@@ -1037,6 +1049,7 @@ export async function fetchCards(params = {}) {
   const countPreference = lookahead && !exact_count ? undefined : exact_count ? "exact" : "planned";
   let query = sb.from(cardsTable).select(selectColumns, { count: countPreference });
   if (species) query = query.eq("species_id", species.id);
+  query = applyLanguageFilter(query);
 
   if (source === "TCG") {
     query = applyEnglishTcgSourceFilter(query);

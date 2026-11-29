@@ -9,6 +9,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { useMediaQuery } from "../lib/useMediaQuery.js";
 import { exploreFiltersAreActive } from "../lib/exploreFilterSummary.js";
 import { pokumonArchiveFilterLabel } from "../lib/pokumonArchiveFilter.js";
+import { CARD_LANGUAGE_OPTIONS, normalizeCardLanguages } from "../lib/cardLanguage.js";
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -58,6 +59,7 @@ function MultiSelectDropdown({
   disabledTitle = "",
   label,
   onPick,
+  clearLabel,
 }) {
   const [search, setSearch] = useState("");
   const searchRef = useRef(null);
@@ -83,7 +85,7 @@ function MultiSelectDropdown({
   };
 
   const displayText =
-    values.length === 0 ? "All" : values.length === 1 ? findLabel(values[0]) : `${values.length} selected`;
+    values.length === 0 ? clearLabel || "All" : values.length === 1 ? findLabel(values[0]) : `${values.length} selected`;
 
   const isActive = values.length > 0;
 
@@ -156,6 +158,17 @@ function MultiSelectDropdown({
             </div>
           )}
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
+            {clearLabel && (
+              <DropdownMenuCheckboxItem
+                checked={values.length === 0}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  onChange([]);
+                }}
+              >
+                {clearLabel}
+              </DropdownMenuCheckboxItem>
+            )}
             {matchingGroups ? (
               matchingGroups.length === 0 ? (
                 <p role="status" className="px-2.5 py-2 text-sm text-gray-500">No matching sets</p>
@@ -286,12 +299,14 @@ export default function FilterPanel({
     filters.source !== "Promo" &&
     filters.source !== "TCG (JPN)";
   const supabaseBackend = useSupabaseBackend();
+  const languages = supabaseBackend ? normalizeCardLanguages(filters.language) : [];
   // Show the sort that really runs; hide choices this backend cannot order by.
   const sortBy = effectiveSortBy(filters.sort_by, { supabase: supabaseBackend });
   const offerSort = (key) => isTCG && isSortSupported(key, { supabase: supabaseBackend });
 
   const isActive = (val) => (Array.isArray(val) ? val.length > 0 : !!val);
   const hasActiveFilters =
+    languages.length > 0 ||
     isActive(filters.supertype) ||
     isActive(filters.rarity) ||
     isActive(filters.set_id) ||
@@ -321,6 +336,15 @@ export default function FilterPanel({
   for (const opt of evoOptions) evoLabelByValue[opt.value] = opt.label;
 
   const activeChips = [];
+  for (const { value, label } of CARD_LANGUAGE_OPTIONS) {
+    if (languages.includes(value)) {
+      activeChips.push({
+        key: `language-${value}`,
+        label: `Card language: ${label}`,
+        onRemove: () => onChange({ language: languages.filter((code) => code !== value) }),
+      });
+    }
+  }
   if (filters.source) {
     activeChips.push({
       key: `source-${filters.source}`,
@@ -474,6 +498,7 @@ export default function FilterPanel({
       supertype: "",
       rarity: [],
       set_id: [],
+      language: [],
       region: [],
       generation: "",
       color: "",
@@ -520,6 +545,20 @@ export default function FilterPanel({
             <option value="Promo">Promo</option>
           </select>
         </div>
+
+        {supabaseBackend && (
+          <div className="flex flex-col min-w-0">
+            <label className="block text-xs font-medium text-gray-500 mb-1 shrink-0">Card language</label>
+            <MultiSelectDropdown
+              label="Filter by card language"
+              clearLabel="All languages"
+              options={CARD_LANGUAGE_OPTIONS}
+              values={languages}
+              onChange={(language) => onChange({ language })}
+              searchable={false}
+            />
+          </div>
+        )}
 
         {options.sets?.length > 0 && (
           <div

@@ -21,6 +21,7 @@ export const DEFAULT_FILTERS = {
   card_id: "",
   jumbo_card: "",
   has_image: "",
+  language: [],
   weather: [],
   environment: [],
   actions: [],
@@ -34,6 +35,7 @@ export const DEFAULT_FILTERS = {
 };
 
 export const ARRAY_FILTER_KEYS = new Set([
+  "language",
   "rarity",
   "set_id",
   "region",

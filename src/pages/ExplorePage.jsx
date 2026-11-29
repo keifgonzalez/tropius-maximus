@@ -26,6 +26,7 @@ import {
 import { getToken, setToken, deleteCardsFromGitHub, getFileContents, updateFileContents, pollWorkflowRun } from "../lib/github";
 import SearchBar, { MIN_SEARCH_LENGTH } from "../components/SearchBar";
 import { exactExploreCardTitle, resolveExploreSpecies } from "../lib/exploreSpeciesSearch.js";
+import { normalizeCardLanguages } from "../lib/cardLanguage.js";
 import FilterPanel, {
   ExploreSetPicker,
   getExploreSourceSets,
@@ -368,6 +369,8 @@ export default function ExplorePage() {
     );
   }, [filters]);
   const searchActive = String(searchQuery || "").trim().length > 0;
+  const languageFiltersActive = USE_SUPABASE_APP && normalizeCardLanguages(filters.language).length > 0;
+  const skipExactCount = annotationFiltersActive || searchActive || languageFiltersActive;
   // The card query is disabled for these (see `enabled` below); TanStack v5
   // keeps a disabled query "pending", so without this the grid skeleton spins forever.
   const indexedNameSearch = USE_SUPABASE_APP &&
@@ -375,10 +378,10 @@ export default function ExplorePage() {
   const searchTooShort = searchQuery.length > 0 && searchQuery.length < MIN_SEARCH_LENGTH && !indexedNameSearch;
 
   // Debounce params 500ms before firing the exact count query. Exact counts are skipped
-  // during active search; planned counts keep search/page navigation responsive.
+  // during search and expensive filter paths; lookahead drives navigation.
   const [countParams, setCountParams] = useState(null);
   useEffect(() => {
-    if (annotationFiltersActive || searchActive) {
+    if (skipExactCount) {
       setCountParams(null);
       return;
     }
@@ -386,12 +389,12 @@ export default function ExplorePage() {
       setCountParams({ q: searchQuery, ...filters });
     }, 500);
     return () => clearTimeout(timer);
-  }, [searchQuery, filters, annotationFiltersActive, searchActive]);
+  }, [searchQuery, filters, skipExactCount]);
 
   const { data: exactTotal, isFetching: countIsLoading } = useQuery({
     queryKey: ["exactCardCount", countParams],
     queryFn: ({ signal }) => fetchExactCardCount({ ...countParams, signal }),
-    enabled: USE_SUPABASE_APP && countParams != null,
+    enabled: USE_SUPABASE_APP && !skipExactCount && countParams != null,
     staleTime: 0,
   });
   const exactTotalMatchesCurrentQuery =
@@ -462,7 +465,7 @@ export default function ExplorePage() {
     ? // Lookahead fetches carry no count, so the estimate is just loaded + 1
       // (e.g. "~61") until the debounced exact count arrives. Annotation
       // filters skip the exact count, so there is nothing to wait for.
-      `${loadedThroughCurrentPage.toLocaleString()}+ cards found${annotationFiltersActive ? "" : " · counting…"}`
+      `${loadedThroughCurrentPage.toLocaleString()}+ cards found${skipExactCount ? "" : " · counting…"}`
     : `${totalIsEstimated ? "~" : ""}${total.toLocaleString()} card${total !== 1 ? "s" : ""} found`;
 
   useEffect(() => {
@@ -699,6 +702,7 @@ export default function ExplorePage() {
       } else {
         setFilters({
           source: newSource,
+          language: filters.language,
           supertype: "",
           rarity: [],
           set_id: [],
@@ -729,6 +733,14 @@ export default function ExplorePage() {
         });
         setSearchQuery("");
       }
+      setPage(1);
+      setSqlCards(null);
+      return;
+    }
+
+    // Update checkbox state immediately so rapid picks compose in the open menu.
+    if (Object.keys(newFilters).length === 1 && "language" in newFilters) {
+      setFilters((prev) => ({ ...prev, language: normalizeCardLanguages(newFilters.language) }));
       setPage(1);
       setSqlCards(null);
       return;
