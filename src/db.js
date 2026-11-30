@@ -1,3 +1,4 @@
+import { accountCache } from "./lib/accountCache.js";
 /**
  * Data layer router: DuckDB-WASM (v1 static site) or Supabase (v2) based on env.
  *
@@ -51,7 +52,14 @@ export async function initDB() {
 }
 
 export async function fetchCards(params) {
-  return useSupabaseBackend() ? (await sb()).fetchCards(params) : (await _getDuck()).fetchCards(params);
+  if (!useSupabaseBackend()) return (await _getDuck()).fetchCards(params);
+  const scope = params?.explore_visibility ? accountCache.capture() : undefined;
+  return (await sb()).fetchCards(params, scope);
+}
+
+export async function setExploreCardsHidden(cardIds, hidden) {
+  const scope = accountCache.capture();
+  return (await sb()).setExploreCardsHidden(cardIds, hidden, scope);
 }
 
 export async function fetchCard(id, source = "TCG") {
@@ -120,9 +128,9 @@ export async function fetchMatchingCardIds(params) {
 
 /** First N matching card IDs (same filters as Explore); Supabase only. */
 export async function fetchFirstNMatchingCardIds(params, limit) {
-  return useSupabaseBackend()
-    ? (await sb()).fetchFirstNMatchingCardIds(params, limit)
-    : (await _getDuck()).fetchFirstNMatchingCardIds(params, limit);
+  if (!useSupabaseBackend()) return (await _getDuck()).fetchFirstNMatchingCardIds(params, limit);
+  const scope = params?.explore_visibility ? accountCache.capture() : undefined;
+  return (await sb()).fetchFirstNMatchingCardIds(params, limit, scope);
 }
 
 /** Lightweight exact count: cards only, no annotations JOIN. */

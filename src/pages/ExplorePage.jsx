@@ -1,14 +1,16 @@
+import { AccountCacheContext, useAccountOperationScope } from "../lib/AccountCacheContext.jsx";
 import { cardSourceForRow } from "../lib/cardSource.js";
 /**
  * ExplorePage — Phase 4: primary Explore route (grid, filters, search, card detail).
  * Data via db.js router (DuckDB or Supabase).
  */
 
-import { useState, useEffect, useCallback, useMemo, useRef, Component, lazy, Suspense } from "react";
+import { useState, useEffect, useCallback, useContext, useMemo, useRef, Component, lazy, Suspense } from "react";
 import { NavLink, useNavigate, useLocation } from "react-router-dom";
 import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   fetchCards,
+  setExploreCardsHidden,
   fetchCard,
   fetchExploreFilterOptions,
   fetchAttributes,
@@ -69,6 +71,7 @@ const USE_SUPABASE_APP =
   Boolean(import.meta.env.VITE_SUPABASE_URL) &&
   Boolean(import.meta.env.VITE_SUPABASE_ANON_KEY);
 const WORKBENCH_QUEUE_STORAGE_KEY = "tm_workbench_queue_id";
+const VISIBILITY_REVISION_KEY = ["exploreVisibilityRevision"];
 const SET_TO_WORKBENCH_CONFIRM_THRESHOLD = 100;
 
 function sortCards(arr, sort_by, sort_dir) {
@@ -212,6 +215,18 @@ export default function ExplorePage() {
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
+  const operationScope = useAccountOperationScope();
+  const accountIdentity = useContext(AccountCacheContext);
+  const privateVisibilityAvailable = USE_SUPABASE_APP && accountIdentity?.startsWith("member:");
+  const [manageVisibility, setManageVisibility] = useState(false);
+  const [showHiddenCards, setShowHiddenCards] = useState(false);
+  const [visibilitySelection, setVisibilitySelection] = useState(EMPTY_SELECTED_CARD_IDS);
+  const [lastHiddenIds, setLastHiddenIds] = useState([]);
+  const [visibilitySaving, setVisibilitySaving] = useState(false);
+  const { data: visibilityRevision } = useQuery({
+    queryKey: VISIBILITY_REVISION_KEY, enabled: false, initialData: 0, gcTime: Infinity,
+  });
+  const visibilitySavingRef = useRef(false);
   const experimentalNav = useExperimentalAppNav();
   const batchSelection = useBatchSelection(USE_SUPABASE_APP);
   /** Collapse batch chrome when the list is empty — saves space; opens automatically when count > 0. */
@@ -274,13 +289,15 @@ export default function ExplorePage() {
   const [supabaseSessionIsAnonymous, setSupabaseSessionIsAnonymous] = useState(false);
 
   /** Grid batch checkboxes only while Batch tools are expanded (SQL mode keeps its own selection). */
+  const managingVisibility = privateVisibilityAvailable && manageVisibility && !sqlCards && !showSqlConsole;
   const batchModeActive = useMemo(
     () =>
       USE_SUPABASE_APP &&
       !sqlCards &&
       !showSqlConsole &&
+      !managingVisibility &&
       batchExploreExpanded,
-    [sqlCards, showSqlConsole, batchExploreExpanded]
+    [sqlCards, showSqlConsole, managingVisibility, batchExploreExpanded]
   );
 
   // ── GitHub PAT state ─────────────────────────────────────────────────
@@ -376,6 +393,16 @@ export default function ExplorePage() {
   const indexedNameSearch = USE_SUPABASE_APP &&
     (resolveExploreSpecies(searchQuery) || exactExploreCardTitle(searchQuery));
   const searchTooShort = searchQuery.length > 0 && searchQuery.length < MIN_SEARCH_LENGTH && !indexedNameSearch;
+  const exploreVisibility = privateVisibilityAvailable ? (showHiddenCards ? "reveal" : "visible") : undefined;
+  const { data: hiddenCount, isError: hiddenCountFailed, refetch: refetchHiddenCount } = useQuery({
+    queryKey: ["exploreHiddenCount", searchQuery, filters, visibilityRevision],
+    queryFn: async ({ signal }) => {
+      const { count } = await fetchCards({ q: searchQuery, ...filters, explore_visibility: "hidden_count", signal });
+      return count;
+    },
+    enabled: privateVisibilityAvailable && !sqlCards && !searchTooShort,
+    staleTime: 0,
+  });
 
   // Debounce params 500ms before firing the exact count query. Exact counts are skipped
   // during search and expensive filter paths; lookahead drives navigation.
@@ -399,14 +426,55 @@ export default function ExplorePage() {
   });
   const exactTotalMatchesCurrentQuery =
     countParams != null &&
+    (exploreVisibility !== "visible" || hiddenCount !== undefined) &&
     countParams.q === searchQuery &&
     JSON.stringify(countParams) === JSON.stringify({ q: searchQuery, ...filters });
   const currentCountIsLoading = countIsLoading && exactTotalMatchesCurrentQuery;
   const cardListKey = useMemo(
-    () => hashKey([searchQuery, filters, pageSize]),
-    [searchQuery, filters, pageSize]
+    () => hashKey([searchQuery, filters, pageSize, exploreVisibility, visibilityRevision]),
+    [searchQuery, filters, pageSize, exploreVisibility, visibilityRevision]
   );
   const searchPageCursorsRef = useRef(new Map());
+  const toggleHiddenCards = () => {
+    setVisibilitySelection(EMPTY_SELECTED_CARD_IDS);
+    setPage(1);
+    setShowHiddenCards((show) => !show);
+  };
+  const toggleVisibilitySelection = useCallback((id) => {
+    setVisibilitySelection((selected) => {
+      const next = new Set(selected);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const saveVisibility = useCallback(async (ids, hidden) => {
+    if (!ids.length || visibilitySavingRef.current) return;
+    visibilitySavingRef.current = true;
+    setVisibilitySaving(true);
+    try {
+      const changedIds = await operationScope.guard(setExploreCardsHidden)(ids, hidden);
+      if (!operationScope.isCurrent()) return;
+      if (hidden) {
+        if (changedIds.length) setLastHiddenIds(changedIds);
+      } else {
+        setLastHiddenIds((last) => last.filter((id) => !changedIds.includes(id)));
+      }
+      setVisibilitySelection(EMPTY_SELECTED_CARD_IDS);
+      searchPageCursorsRef.current.clear();
+      setPage(1);
+      queryClient.setQueryData(VISIBILITY_REVISION_KEY, (current) => (current ?? 0) + 1);
+    } catch (error) {
+      if (operationScope.isCurrent()) toastError(error, { description: "Could not save card visibility." });
+    } finally {
+      visibilitySavingRef.current = false;
+      if (operationScope.isCurrent()) setVisibilitySaving(false);
+    }
+  }, [operationScope, queryClient]);
+  const unhideCard = useCallback((id) => saveVisibility([id], false), [saveVisibility]);
+  useEffect(() => {
+    setVisibilitySelection(EMPTY_SELECTED_CARD_IDS);
+  }, [searchQuery, filters, managingVisibility]);
   const currentSearchCursor = searchActive
     ? searchPageCursorsRef.current.get(cardListKey)?.[page] ?? null
     : null;
@@ -417,6 +485,7 @@ export default function ExplorePage() {
       fetchCards({
         q: searchQuery,
         ...filters,
+        explore_visibility: exploreVisibility,
         page: targetPage,
         page_size: pageSize,
         ...(USE_SUPABASE_APP ? { exact_count: false } : {}),
@@ -425,7 +494,8 @@ export default function ExplorePage() {
         cursor,
         signal,
       }),
-  }), [cardListKey, searchQuery, filters, pageSize]);
+    refetchOnWindowFocus: privateVisibilityAvailable ? "always" : undefined,
+  }), [cardListKey, searchQuery, filters, pageSize, exploreVisibility, privateVisibilityAvailable]);
 
   const {
     data: cardsResult,
@@ -454,7 +524,8 @@ export default function ExplorePage() {
     hasPotentialNextPage ? loadedThroughCurrentPage + 1 : loadedThroughCurrentPage
   );
   const total = exactTotalMatchesCurrentQuery
-    ? exactTotal ?? safeEstimatedTotal
+    ? exactTotal == null ? safeEstimatedTotal
+      : Math.max(0, exactTotal - (exploreVisibility === "visible" ? hiddenCount : 0))
     : safeEstimatedTotal;
   const totalIsEstimated = !exactTotalMatchesCurrentQuery || currentCountIsLoading;
   const countLabel = searchTooShort
@@ -491,7 +562,7 @@ export default function ExplorePage() {
     const byKey = new Map();
     const order = [];
     for (const c of raw) {
-      const key = exploreGridRowDedupeKey(c);
+      const key = c.explore_hidden ? `hidden:${c.id}` : exploreGridRowDedupeKey(c);
       const existing = byKey.get(key);
       if (!existing) {
         byKey.set(key, c);
@@ -509,19 +580,22 @@ export default function ExplorePage() {
     () =>
       showSqlConsole
         ? selectedCardIds
-        : batchModeActive
+        : managingVisibility
+          ? visibilitySelection
+          : batchModeActive
           ? batchSelection.idSet
           : EMPTY_SELECTED_CARD_IDS,
-    [showSqlConsole, selectedCardIds, batchModeActive, batchSelection.idSet]
+    [showSqlConsole, selectedCardIds, managingVisibility, visibilitySelection, batchModeActive, batchSelection.idSet]
   );
   // useRef avoids TDZ: handleToggleCardSelection/handleToggleBatchCard are defined later
   const cardGridHandlersRef = useRef({ onToggleCard: null, onToggleBatch: null });
   const cardGridOnToggleSelection = useCallback(
     (id, meta) => {
       if (showSqlConsole) cardGridHandlersRef.current.onToggleCard(id, meta);
+      else if (managingVisibility) toggleVisibilitySelection(id);
       else if (batchModeActive) cardGridHandlersRef.current.onToggleBatch(id, meta);
     },
-    [showSqlConsole, batchModeActive]
+    [showSqlConsole, managingVisibility, toggleVisibilitySelection, batchModeActive]
   );
   useEffect(() => {
     if (!selectedWorkbenchQueue?.id) return;
@@ -550,12 +624,16 @@ export default function ExplorePage() {
   // Prefer the debounced exact count only when it matches the current search/filter params.
   useEffect(() => {
     if (searchActive || sqlCards || !cardsResult || cardsPlaceholderData) return;
+    if (privateVisibilityAvailable && page > 1 && cardsResult.cards.length === 0) {
+      setPage(1);
+      return;
+    }
     const t = total;
     const { page_size } = cardsResult;
     if (typeof t !== "number" || t <= 0 || !page_size) return;
     const maxPage = Math.max(1, Math.ceil(t / page_size));
     setPage((p) => (p > maxPage ? maxPage : p));
-  }, [cardsResult, sqlCards, total, cardsPlaceholderData, searchActive]);
+  }, [cardsResult, sqlCards, total, cardsPlaceholderData, searchActive, privateVisibilityAvailable, page]);
   // 416 Range Not Satisfiable: the requested page offset is past the real row count.
   // This happens on cold loads with ?page=2+ before the debounced exactTotal arrives.
   // Reset to page 1 so the query can succeed; the clamp effect then sets the correct maxPage.
@@ -838,6 +916,7 @@ export default function ExplorePage() {
       const { added, totalMatch, capped } = await batchSelection.selectAllMatchingExplore({
         q: searchQuery,
         ...filters,
+        explore_visibility: exploreVisibility,
       });
       if (totalMatch === 0) {
         toastWarning("No cards match your current search and filters.");
@@ -857,7 +936,7 @@ export default function ExplorePage() {
     } catch (e) {
       toastError(e);
     }
-  }, [batchSelection, filters, searchQuery]);
+  }, [batchSelection, filters, searchQuery, exploreVisibility]);
 
   /** Optional toast action — stay on Explore by default; users open Workbench when ready. */
   const workbenchToastAction = useCallback(
@@ -922,7 +1001,7 @@ export default function ExplorePage() {
     setWorkbenchMatchingAppendBusy(true);
     try {
       const { ids, totalMatch, capped: matchingCapped } = await fetchFirstNMatchingCardIds(
-        { q: searchQuery, ...filters },
+        { q: searchQuery, ...filters, explore_visibility: exploreVisibility },
         BATCH_EDIT_MAX_CARDS
       );
       if (ids.length === 0) {
@@ -969,6 +1048,7 @@ export default function ExplorePage() {
     }
   }, [
     filters,
+    exploreVisibility,
     queryClient,
     searchQuery,
     selectedWorkbenchQueue,
@@ -1588,7 +1668,57 @@ export default function ExplorePage() {
           </p>
         )}
 
-        {USE_SUPABASE_APP && !sqlCards && !showSqlConsole && (
+        {privateVisibilityAvailable && !sqlCards && !showSqlConsole && (
+          <div className="my-3 flex flex-wrap items-center gap-2" aria-label="Card visibility" role="group">
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-pressed={managingVisibility}
+              disabled={visibilitySaving}
+              onClick={() => {
+                setManageVisibility((managing) => !managing);
+                setBatchExploreExpanded(false);
+                setVisibilitySelection(EMPTY_SELECTED_CARD_IDS);
+              }}
+            >
+              {managingVisibility ? "Done managing visibility" : "Manage visibility"}
+            </Button>
+            {managingVisibility && (
+              <>
+                <Button size="sm" disabled={visibilitySaving || visibilitySelection.size === 0}
+                  onClick={() => saveVisibility([...visibilitySelection], true)}>
+                  Hide selected{visibilitySelection.size > 0 ? ` (${visibilitySelection.size})` : ""}
+                </Button>
+                {visibilitySelection.size === 0 && (
+                  <span className="text-xs text-gray-600">Select cards to hide from your Explore results.</span>
+                )}
+              </>
+            )}
+            {(showHiddenCards || hiddenCount > 0) && (
+              <Button variant="secondary" size="sm" aria-pressed={showHiddenCards}
+                onClick={toggleHiddenCards} disabled={visibilitySaving}>
+                {showHiddenCards ? "Stop showing hidden cards"
+                  : `Show ${hiddenCount.toLocaleString()} hidden card${hiddenCount === 1 ? "" : "s"}`}
+              </Button>
+            )}
+            {lastHiddenIds.length > 0 && (
+              <span className="inline-flex items-center gap-1 text-xs text-gray-600" role="status">
+                {lastHiddenIds.length} hidden
+                <Button variant="ghost" size="sm" disabled={visibilitySaving}
+                  onClick={() => saveVisibility(lastHiddenIds, false)}>
+                  Undo
+                </Button>
+              </span>
+            )}
+            {hiddenCountFailed && (
+              <Button variant="ghost" size="sm" onClick={() => refetchHiddenCount()}>
+                Retry hidden card count
+              </Button>
+            )}
+          </div>
+        )}
+
+        {USE_SUPABASE_APP && !sqlCards && !showSqlConsole && !managingVisibility && (
           <div className="relative z-20 mb-7 mt-1">
             {!batchExploreExpanded ? (
               <div className="flex justify-start">
@@ -2095,8 +2225,12 @@ export default function ExplorePage() {
               loading={sqlCards ? false : listAwaitingFirstData}
               onCardClick={cardGridOnCardClick}
               selectedCardIds={cardGridSelectedCardIds}
-              onToggleSelection={(showSqlConsole || batchModeActive) ? cardGridOnToggleSelection : undefined}
+              onToggleSelection={(showSqlConsole || batchModeActive || (managingVisibility && !visibilitySaving))
+                ? cardGridOnToggleSelection : undefined}
+              onUnhide={!sqlCards && !showSqlConsole && showHiddenCards ? unhideCard : undefined}
+              unhideDisabled={visibilitySaving}
               onResetExplore={resetExploreFilters}
+              allMatchesHidden={!sqlCards && page === 1 && exploreVisibility === "visible" && hiddenCount > 0}
               showResetWhenEmpty={!sqlCards && exploreConstraintsActive}
               anonymousRlsBlocked={USE_SUPABASE_APP && supabaseSessionIsAnonymous}
             />

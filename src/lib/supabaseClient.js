@@ -3,8 +3,24 @@
  * (e.g. anonymous sign-in — see supabaseAuthBootstrap.js).
  */
 import { createClient } from "@supabase/supabase-js";
+import { accountCache } from "./accountCache.js";
+import { createAccountBoundClient } from "./accountBoundClient.js";
 
 let _client = null;
+const accountClients = new WeakMap();
+
+export function getAccountSupabase(scope = accountCache.capture()) {
+  scope.assertCurrent();
+  if (!accountClients.has(scope)) {
+    accountClients.set(scope, createAccountBoundClient({
+      url: import.meta.env.VITE_SUPABASE_URL,
+      key: import.meta.env.VITE_SUPABASE_ANON_KEY,
+      auth: getSupabase().auth,
+      scope,
+    }));
+  }
+  return accountClients.get(scope);
+}
 
 export function isSupabaseConfigured() {
   const url = import.meta.env.VITE_SUPABASE_URL;

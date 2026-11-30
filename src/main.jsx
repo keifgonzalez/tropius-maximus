@@ -1,13 +1,14 @@
-import { StrictMode, useState, useEffect, useMemo } from "react";
+import { StrictMode, useState, useEffect, useSyncExternalStore } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "sonner";
 import "./index.css";
 import { initDB, fetchExploreFilterOptions } from "./db";
 import App from "./App.jsx";
 import { getSupabase } from "./lib/supabaseClient.js";
-import { isNonAnonymousSession } from "./lib/authInvite.js";
+import { accountCache } from "./lib/accountCache.js";
+import { AccountCacheContext } from "./lib/AccountCacheContext.jsx";
 
 /** Keep in sync with ExplorePage FILTER_OPTIONS_STALE_MS */
 const FILTER_OPTIONS_STALE_MS = 30 * 60 * 1000;
@@ -25,7 +26,11 @@ const requireEmailAuth =
  * so first paint / router mount are not contending with the filter-options network call.
  */
 function scheduleExploreFilterOptionsPrefetch(queryClient) {
+  let cancelled = false;
+  let idleId;
+  let frameId;
   const run = () => {
+    if (cancelled) return;
     void queryClient.prefetchQuery({
       queryKey: ["filterOptions", "explore"],
       queryFn: fetchExploreFilterOptions,
@@ -33,52 +38,65 @@ function scheduleExploreFilterOptionsPrefetch(queryClient) {
     });
   };
   if (typeof requestIdleCallback === "function") {
-    requestIdleCallback(run, { timeout: useSupabase ? 2500 : 4000 });
+    idleId = requestIdleCallback(run, { timeout: useSupabase ? 2500 : 4000 });
   } else {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(run);
+    frameId = requestAnimationFrame(() => {
+      frameId = requestAnimationFrame(run);
     });
   }
+  return () => {
+    cancelled = true;
+    if (idleId != null) cancelIdleCallback(idleId);
+    if (frameId != null) cancelAnimationFrame(frameId);
+  };
 }
 
 function Root() {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState(null);
-  const queryClient = useMemo(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: { staleTime: 5 * 60_000, retry: 1 },
-        },
-      }),
-    []
-  );
+  const scope = useSyncExternalStore(accountCache.subscribe, accountCache.getSnapshot);
+  const queryClient = scope.queryClient;
+
+  useEffect(() => {
+    if (!useSupabase) {
+      accountCache.update(null);
+      return;
+    }
+    try {
+      return accountCache.connect(getSupabase().auth);
+    } catch (err) {
+      setError(err?.message || String(err));
+    }
+  }, [accountCache]);
 
   useEffect(() => {
     const timeout = setTimeout(() => {
       setError("Load timed out (30s). Check the browser console for errors.");
     }, 30000);
+    let cancelled = false;
     initDB()
-      .then(async () => {
+      .then(() => {
         clearTimeout(timeout);
-        if (requireEmailAuth) {
-          const {
-            data: { session },
-          } = await getSupabase().auth.getSession();
-          if (!isNonAnonymousSession(session)) {
-            setReady(true);
-            return;
-          }
-        }
+        if (cancelled) return;
         setReady(true);
-        scheduleExploreFilterOptionsPrefetch(queryClient);
       })
       .catch((err) => {
         clearTimeout(timeout);
+        if (cancelled) return;
         console.error("initDB error:", err);
         setError(err?.message || String(err));
       });
-  }, [queryClient]);
+    return () => {
+      cancelled = true;
+      clearTimeout(timeout);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !scope.ready) return;
+    if (requireEmailAuth && !scope.identity.startsWith("member:")) return;
+    return scheduleExploreFilterOptionsPrefetch(queryClient);
+  }, [ready, scope.ready, scope.identity, queryClient]);
 
   if (error) {
     return (
@@ -103,7 +121,7 @@ function Root() {
     );
   }
 
-  if (!ready) {
+  if (!ready || !scope.ready) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-50">
         <div className="text-center">
@@ -121,9 +139,11 @@ function Root() {
 
   return (
     <BrowserRouter>
-      <QueryClientProvider client={queryClient}>
-        <App />
-        <Toaster position="top-right" closeButton richColors />
+      <QueryClientProvider key={scope.generation} client={queryClient}>
+        <AccountCacheContext.Provider value={useSupabase ? scope.identity : null}>
+          <App />
+          <Toaster position="top-right" closeButton richColors />
+        </AccountCacheContext.Provider>
       </QueryClientProvider>
     </BrowserRouter>
   );

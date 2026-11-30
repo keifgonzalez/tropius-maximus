@@ -3,7 +3,8 @@
  * Phase 3: browse + annotations + filters + form options (static-heavy).
  */
 
-import { assertSupabaseConfigured, getSupabase } from "../../lib/supabaseClient.js";
+import { assertSupabaseConfigured, getSupabase, getAccountSupabase } from "../../lib/supabaseClient.js";
+import { accountCache } from "../../lib/accountCache.js";
 import { ensureSupabaseSession } from "../../lib/supabaseAuthBootstrap.js";
 import {
   normalizeEmbeddedAnnotation,
@@ -35,9 +36,9 @@ export { BATCH_EDIT_MAX_CARDS };
 const HIDDEN_JPN_SET_IDS = ["neo1", "neo2", "neo3", "neo4"];
 const HIDDEN_JPN_SET_ID_FILTER = `set_id.not.in.(${HIDDEN_JPN_SET_IDS.join(",")})`;
 
-async function sbReady() {
+async function sbReady(scope) {
   await ensureSupabaseSession();
-  return getSupabase();
+  return scope ? getAccountSupabase(scope) : getSupabase();
 }
 
 function normalizeSupertypeDisplay(s) {
@@ -779,6 +780,7 @@ function gridRowFromCard(row) {
     supertype: row.supertype,
     subtypes: row.subtypes,
     is_pocket: isPocketOrigin(row.origin, row.origin_detail),
+    ...(row.visibility?.length ? { explore_hidden: true } : {}),
     is_custom: row.origin === "manual" && !isPromoOriginDetail(row.origin_detail),
     is_promo:
       row.origin === "manual" &&
@@ -833,8 +835,8 @@ export function gridCardToDetailPlaceholder(gridRow) {
  * @param {boolean} [params.lookahead] — If true, fetch one extra row to know whether a next page exists.
  * @param {{name:string,id:string}|null} [params.cursor] — Search cursor for keyset pagination.
  */
-export async function fetchCards(params = {}) {
-  const sb = await sbReady();
+export async function fetchCards(params = {}, scope = params.explore_visibility ? accountCache.capture() : undefined) {
+  const sb = await sbReady(scope);
   const {
     q = "",
     supertype = "",
@@ -869,11 +871,17 @@ export async function fetchCards(params = {}) {
     cursor = null,
     signal = undefined,
     count_only = false,
+    explore_visibility,
   } = params;
   const qTrim = String(q ?? "").trim();
   const species = resolveExploreSpecies(qTrim);
   const exactTitle = exactExploreCardTitle(qTrim);
-  const cardsTable = species ? "explore_species_cards" : "cards";
+  const hiddenCountOnly = explore_visibility === "hidden_count";
+  const visibleOnly = explore_visibility === "visible";
+  const revealHidden = explore_visibility === "reveal";
+  let cardsTable = species ? "explore_species_cards" : "cards";
+  if (hiddenCountOnly) cardsTable = species ? "explore_hidden_species_cards" : "explore_hidden_catalog_cards";
+  if (visibleOnly) cardsTable = species ? "explore_visible_species_cards" : "explore_visible_catalog_cards";
   const languages = normalizeCardLanguages(language);
   const applyLanguageFilter = (query) => {
     if (!languages.length) return query;
@@ -1042,12 +1050,17 @@ export async function fetchCards(params = {}) {
       ? "annotations:explore_grid_annotation"
       : "annotations(image_override, extra, updated_by, updated_at)";
 
-  const selectColumns = ids_only
+  const selectColumns = hiddenCountOnly
+    ? useAnnInner ? "id, annotations!inner()" : "id"
+    : ids_only
     ? (useAnnInner ? `id, set_id, number, origin, ${annSelect}` : "id, set_id, number, origin")
     : `id, name, set_id, set_name, image_small, image_large, number, hp, rarity, origin, origin_detail, supertype, subtypes, created_by, ${annSelect}`;
 
-  const countPreference = lookahead && !exact_count ? undefined : exact_count ? "exact" : "planned";
-  let query = sb.from(cardsTable).select(selectColumns, { count: countPreference });
+  const visibilityEmbed = revealHidden && !ids_only ? ", visibility:explore_hidden_cards(card_id)" : "";
+  const countPreference = hiddenCountOnly || exact_count ? "exact" : lookahead ? undefined : "planned";
+  let query = sb.from(cardsTable).select(selectColumns + visibilityEmbed, {
+    count: countPreference, head: hiddenCountOnly,
+  });
   if (species) query = query.eq("species_id", species.id);
   query = applyLanguageFilter(query);
 
@@ -1206,6 +1219,12 @@ export async function fetchCards(params = {}) {
     query = query.or(parts.join(","));
   }
 
+  if (hiddenCountOnly) {
+    const { count, error } = await (signal ? query.abortSignal(signal) : query);
+    if (error) throw error;
+    return { count: count ?? 0 };
+  }
+
   if (useSearchCursor) {
     const cursorName = String(cursor?.name || "");
     const cursorId = String(cursor?.id || "");
@@ -1229,7 +1248,7 @@ export async function fetchCards(params = {}) {
     } else if (sort_by === "recent") {
       // Keep "recent desc" stable when many rows share near-identical created_at.
       query = query.order("id", { ascending, nullsFirst: false });
-    } else if (source === "Promo") {
+    } else if (source === "Promo" || explore_visibility) {
       // Different query plans must agree on which equal-name rows cross the page boundary.
       query = query.order("id", { ascending: true, nullsFirst: false });
     }
@@ -1259,7 +1278,7 @@ export async function fetchCards(params = {}) {
       const key = buildJpnCardKey(row.set_id, row.number);
       // Zero is the normalization fallback for unnumbered prints, so it
       // cannot establish that two rows represent the same card.
-      if (!key || key.endsWith(":0")) {
+      if (!key || key.endsWith(":0") || row.visibility?.length) {
         byKey.set(`id:${row.id}`, row);
         continue;
       }
@@ -1289,6 +1308,15 @@ export async function fetchCards(params = {}) {
   return { cards, total: count ?? cards.length, page: pageInt, page_size: pageSizeInt, has_more: hasMore };
 }
 
+export async function setExploreCardsHidden(cardIds, hidden, scope = accountCache.capture()) {
+  const sb = await sbReady(scope);
+  const { data, error } = await sb.rpc("set_explore_cards_hidden", {
+    p_card_ids: cardIds, p_hidden: hidden,
+  });
+  if (error) throw error;
+  return data ?? [];
+}
+
 const BATCH_ID_PAGE_SIZE = 500;
 
 /**
@@ -1296,25 +1324,27 @@ const BATCH_ID_PAGE_SIZE = 500;
  * Use for Explore "select all matching" when total may exceed {@link BATCH_EDIT_MAX_CARDS}.
  * @returns {{ ids: string[], totalMatch: number, capped: boolean }}
  */
-export async function fetchFirstNMatchingCardIds(params = {}, limit = BATCH_EDIT_MAX_CARDS) {
+export async function fetchFirstNMatchingCardIds(params = {}, limit = BATCH_EDIT_MAX_CARDS,
+  scope = params.explore_visibility ? accountCache.capture() : undefined) {
   const { page: _p, page_size: _ps, ...rest } = params;
-  const probe = await fetchCards({ ...rest, page: 1, page_size: 1, exact_count: true });
+  const probe = await fetchCards({ ...rest, page: 1, page_size: 1, exact_count: true }, scope);
   const totalMatch = typeof probe.total === "number" ? probe.total : 0;
   const cap = Math.min(Math.max(0, limit), totalMatch);
   if (cap === 0) {
     return { ids: [], totalMatch, capped: false };
   }
   const ids = [];
+  const pageSize = Math.min(BATCH_ID_PAGE_SIZE, cap);
   let page = 1;
   while (ids.length < cap) {
-    const pageSize = Math.min(BATCH_ID_PAGE_SIZE, cap - ids.length);
+    scope?.assertCurrent();
     const { cards } = await fetchCards({
       ...rest,
       page,
       page_size: pageSize,
       exact_count: false,
       ids_only: true,
-    });
+    }, scope);
     for (const c of cards) {
       ids.push(c.id);
       if (ids.length >= cap) break;

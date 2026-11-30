@@ -19,7 +19,7 @@ import { isPocketOrigin } from "../lib/cardSource.js";
 const EAGER_IMAGE_COUNT = 6;
 const HIGH_PRIORITY_IMAGE_COUNT = 2;
 
-function CardItem({ card, isSelected, onCardClick, onToggleSelection, index = Infinity }) {
+function CardItem({ card, isSelected, onCardClick, onToggleSelection, onUnhide, unhideDisabled, index = Infinity }) {
   const displayImage = card.image_override || card.image_small || card.image_large;
   const [imgLoaded, setImgLoaded] = useState(false);
   const supabase = useSupabaseBackend();
@@ -43,7 +43,7 @@ function CardItem({ card, isSelected, onCardClick, onToggleSelection, index = In
     <div
       className="relative aspect-[2.5/3.5] rounded-lg shadow-sm transition-all duration-200 ease-out hover:z-10 hover:scale-105 hover:shadow-xl"
     >
-      {onToggleSelection && (
+      {onToggleSelection && !(card.explore_hidden && onUnhide) && (
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -56,6 +56,7 @@ function CardItem({ card, isSelected, onCardClick, onToggleSelection, index = In
                          : "bg-white/80 border-gray-300 hover:border-green-400"
                      }`}
           aria-label={isSelected ? "Deselect card" : "Select card"}
+          aria-pressed={isSelected}
         >
           {isSelected && <Check className="w-4 h-4 text-white" strokeWidth={3} aria-hidden />}
         </button>
@@ -65,7 +66,7 @@ function CardItem({ card, isSelected, onCardClick, onToggleSelection, index = In
         <div className="absolute inset-0 bg-green-500/20 rounded-lg pointer-events-none z-[5]" />
       )}
 
-      {(card.is_custom || isPromo || isPocket) && (
+      {(card.is_custom || isPromo || isPocket || card.explore_hidden) && (
         <div className="pointer-events-none absolute top-2 right-2 z-10 flex flex-col items-end gap-1">
           {card.is_custom && (
             <div
@@ -91,6 +92,11 @@ function CardItem({ card, isSelected, onCardClick, onToggleSelection, index = In
             >
               <span>Pocket</span>
             </div>
+          )}
+          {card.explore_hidden && (
+            <span className="rounded-full bg-gray-900 px-2 py-1 text-[10px] font-semibold text-white shadow-md">
+              Hidden
+            </span>
           )}
         </div>
       )}
@@ -144,6 +150,13 @@ function CardItem({ card, isSelected, onCardClick, onToggleSelection, index = In
           )}
         </div>
       </button>
+      {card.explore_hidden && onUnhide && (
+        <button type="button"
+          className="absolute left-2 top-2 z-10 rounded-md bg-white px-2 py-1.5 text-xs font-semibold text-tm-canopy shadow-md focus-visible:ring-2 focus-visible:ring-tm-mist disabled:opacity-60"
+          onClick={() => onUnhide(card.id)} disabled={unhideDisabled}>
+          Unhide
+        </button>
+      )}
     </div>
   );
 }
@@ -156,7 +169,10 @@ function CardGrid({
   onCardClick,
   selectedCardIds = new Set(),
   onToggleSelection,
+  onUnhide,
+  unhideDisabled,
   onResetExplore,
+  allMatchesHidden = false,
   showResetWhenEmpty = false,
   anonymousRlsBlocked = false,
 }) {
@@ -173,6 +189,13 @@ function CardGrid({
 
   // Empty state
   if (cards.length === 0) {
+    if (allMatchesHidden) {
+      return (
+        <div className="rounded-xl border border-gray-200 bg-gray-50/80 px-6 py-14 text-center max-w-lg mx-auto">
+          <p className="text-lg font-semibold text-gray-800">All matching cards are hidden</p>
+        </div>
+      );
+    }
     if (anonymousRlsBlocked) {
       return (
         <div className="rounded-xl border border-amber-200 bg-amber-50/90 px-6 py-14 text-center max-w-lg mx-auto">
@@ -225,6 +248,8 @@ function CardGrid({
           isSelected={selectedCardIds.has(card.id)}
           onCardClick={onCardClick}
           onToggleSelection={onToggleSelection}
+          onUnhide={onUnhide}
+          unhideDisabled={unhideDisabled}
         />
       ))}
     </div>
