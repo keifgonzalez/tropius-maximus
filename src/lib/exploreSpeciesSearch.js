@@ -1,8 +1,13 @@
-// Reviewed aliases for National Pokédex #026. Enable new species here after
-// reviewing their catalog links. Source: https://pokeapi.co/api/v2/pokemon-species/26/
-const raichu = { id: 26, name: "Raichu" };
+// Enable reviewed PokeAPI species names here after staging their catalog links.
 const aliases = new Map(
-  ["raichu", "ライチュウ", "라이츄", "雷丘"].map((name) => [name, raichu])
+  [
+    { id: 26, name: "Raichu", names: ["raichu", "ライチュウ", "라이츄", "雷丘"] },
+    { id: 150, name: "Mewtwo", names: ["mewtwo", "mewtu", "ミュウツー", "뮤츠", "超夢", "超梦"] },
+    { id: 151, name: "Mew", names: ["mew", "ミュウ", "뮤", "夢幻", "梦幻"] },
+  ].flatMap(({ id, name, names }) => {
+    const species = { id, name };
+    return names.map((alias) => [alias, species]);
+  })
 );
 
 export function resolveExploreSpecies(query) {
